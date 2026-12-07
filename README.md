@@ -98,7 +98,9 @@ When the ticket link is enabled, the ticket number is a link. Telegram’s link 
 
 ## Check that it works
 
-Open a ticket that matches the filters. The message should arrive in the configured chat within a few seconds.
+Open a saved plugin instance and click **Send test message**. osTicket checks the bot token, then posts a short message to the chat id currently in the form, including changes that are not saved yet. The ticket filters are not applied. Click **Save** to keep those settings. The button is available after the instance has been saved once.
+
+A new ticket that matches the filters should also produce a notification within a few seconds.
 
 Failures are written to the PHP error log as `Telegram plugin (…)`, including a missing token, a rejected chat id, a cURL error, or a non-200 response from Telegram. The bot token is shortened in those lines.
 

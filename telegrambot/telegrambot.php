@@ -149,6 +149,43 @@ class TelegramPlugin extends Plugin {
         ), $debug, $ticketNumber);
     }
 
+    function probeConfiguration($token, $chatId) {
+        try {
+            $token = trim((string) $token);
+            $chatId = trim((string) $chatId);
+            if (!$this->isValidToken($token)) {
+                return array('ok' => false, 'message' => 'The bot token is missing or has an invalid format.');
+            }
+            if (!$this->isValidChatId($chatId)) {
+                return array('ok' => false, 'message' => 'The chat id is missing or has an invalid format.');
+            }
+
+            $identity = $this->callTelegram($token, 'getMe', new stdClass());
+            if (!$this->telegramAccepted($identity)) {
+                $this->logFailure('test', $this->telegramLogMessage($identity));
+                return array('ok' => false, 'message' => $this->telegramTestMessage('Telegram rejected the bot token', $identity));
+            }
+
+            $sent = $this->callTelegram($token, 'sendMessage', array(
+                'chat_id' => $chatId,
+                'text' => 'osTicket test message. The Telegram bot can post to this chat.',
+                'disable_web_page_preview' => true,
+            ));
+            if (!$this->telegramAccepted($sent)) {
+                $this->logFailure('test', $this->telegramLogMessage($sent));
+                return array('ok' => false, 'message' => $this->telegramTestMessage('Telegram did not deliver the test message', $sent));
+            }
+
+            return array(
+                'ok' => true,
+                'message' => 'Test message sent. Click Save to keep these settings.',
+            );
+        } catch (Throwable $e) {
+            $this->logFailure('test', $e);
+            return array('ok' => false, 'message' => 'The configuration test failed.');
+        }
+    }
+
     function ticketUrl($ticket) {
         try {
             global $ost;
@@ -183,34 +220,58 @@ class TelegramPlugin extends Plugin {
     }
 
     function sendToTelegram($token, $payload, $debug, $ticketNumber) {
-        if (!function_exists('curl_init')) {
-            $this->logFailure('send', 'cURL is not available');
+        $result = $this->callTelegram($token, 'sendMessage', $payload);
+        if ($result['kind'] === 'ok') {
+            if ($debug) {
+                $this->logFailure('send', 'notification sent for ticket #' . $ticketNumber . ' url ' . $this->redactTelegramUrl($result['url']));
+            }
             return;
+        }
+
+        $message = $this->telegramLogMessage($result);
+        if ($debug && $result['url'] !== '') {
+            $message .= ' url ' . $this->redactTelegramUrl($result['url']);
+        }
+        $this->logFailure('send', $message);
+    }
+
+    function callTelegram($token, $method, $payload) {
+        $fail = function ($kind, $description = '', $status = 0, $url = '') {
+            return array(
+                'kind' => $kind,
+                'description' => $this->redactTelegramUrl($description),
+                'status' => (int) $status,
+                'url' => (string) $url,
+            );
+        };
+
+        if (!preg_match('/^[A-Za-z][A-Za-z0-9_]*$/', (string) $method)) {
+            return $fail('http', 'invalid Telegram method');
+        }
+        if (!function_exists('curl_init')) {
+            return $fail('curl_missing');
         }
 
         $data = json_encode($payload);
         if ($data === false) {
-            $this->logFailure('send', 'failed to encode the notification');
-            return;
+            return $fail('encode');
         }
 
-        $url = 'https://api.telegram.org/bot' . $token . '/sendMessage';
+        $url = 'https://api.telegram.org/bot' . $token . '/' . $method;
         $ch = curl_init($url);
         if ($ch === false) {
-            $this->logFailure('send', 'failed to initialize cURL');
-            return;
+            return $fail('init');
         }
 
+        $result = false;
+        $statusCode = 0;
         try {
-            $result = false;
-            $statusCode = 0;
             for ($redirects = 0; $redirects < 4; $redirects++) {
                 if ($redirects > 0) {
                     curl_close($ch);
                     $ch = curl_init($url);
                     if ($ch === false) {
-                        $this->logFailure('send', 'failed to initialize cURL');
-                        return;
+                        return $fail('init');
                     }
                 }
 
@@ -226,12 +287,7 @@ class TelegramPlugin extends Plugin {
 
                 $result = curl_exec($ch);
                 if ($result === false) {
-                    $message = 'request failed: ' . curl_error($ch);
-                    if ($debug) {
-                        $message .= ' url ' . $this->redactTelegramUrl($url);
-                    }
-                    $this->logFailure('send', $message);
-                    return;
+                    return $fail('transport', curl_error($ch), 0, $url);
                 }
 
                 $statusCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -245,31 +301,88 @@ class TelegramPlugin extends Plugin {
                 }
                 $url = $next;
             }
-
-            if ($statusCode !== 200) {
-                $description = $this->telegramError($result);
-                $message = 'HTTP ' . $statusCode . ($description !== '' ? ' ' . $description : '');
-                if ($debug) {
-                    $message .= ' url ' . $this->redactTelegramUrl($url);
-                }
-                $this->logFailure('send', $message);
-                return;
-            }
-
-            if ($debug) {
-                $this->logFailure('send', 'notification sent for ticket #' . $ticketNumber . ' url ' . $this->redactTelegramUrl($url));
-            }
         } catch (Throwable $e) {
-            $this->logFailure('send', $e);
+            return $fail('exception', $this->redactTelegramUrl($e->getMessage()));
         } finally {
             try {
                 if ($ch) {
                     curl_close($ch);
                 }
             } catch (Throwable $e) {
-                $this->logFailure('send', $e);
             }
         }
+
+        if ($statusCode !== 200) {
+            return $fail('http', $this->telegramError($result), $statusCode, $url);
+        }
+
+        $apiOk = true;
+        $description = '';
+        $decoded = json_decode((string) $result, true);
+        if (is_array($decoded) && array_key_exists('ok', $decoded)) {
+            $apiOk = (bool) $decoded['ok'];
+            if (!$apiOk && isset($decoded['description'])) {
+                $description = (string) $decoded['description'];
+            }
+        }
+
+        return array(
+            'kind' => 'ok',
+            'description' => $description,
+            'status' => $statusCode,
+            'url' => $url,
+            'api_ok' => $apiOk,
+        );
+    }
+
+    function telegramAccepted($result) {
+        return is_array($result)
+            && isset($result['kind']) && $result['kind'] === 'ok'
+            && (!isset($result['api_ok']) || $result['api_ok']);
+    }
+
+    function telegramLogMessage($result) {
+        $kind = is_array($result) && isset($result['kind']) ? $result['kind'] : '';
+        $description = is_array($result) && isset($result['description']) ? (string) $result['description'] : '';
+        $status = is_array($result) && isset($result['status']) ? (int) $result['status'] : 0;
+        switch ($kind) {
+            case 'curl_missing':
+                return 'cURL is not available';
+            case 'encode':
+                return 'failed to encode the notification';
+            case 'init':
+                return 'failed to initialize cURL';
+            case 'transport':
+                return 'request failed: ' . $description;
+            case 'http':
+                return 'HTTP ' . $status . ($description !== '' ? ' ' . $description : '');
+            default:
+                return $description !== '' ? $description : 'request failed';
+        }
+    }
+
+    function telegramTestMessage($prefix, $result) {
+        $kind = is_array($result) && isset($result['kind']) ? $result['kind'] : '';
+        $description = trim(is_array($result) && isset($result['description']) ? (string) $result['description'] : '');
+        $description = str_replace(array("\r", "\n"), ' ', $this->redactTelegramUrl($description));
+        if (strlen($description) > 300) {
+            $description = substr($description, 0, 300);
+        }
+
+        if ($kind === 'curl_missing') {
+            return 'PHP cURL is not available, so osTicket cannot reach Telegram.';
+        }
+        if ($kind === 'transport') {
+            return $description !== '' ? 'Could not reach Telegram: ' . $description : 'Could not reach Telegram.';
+        }
+        if ($description !== '') {
+            return $prefix . ': ' . $description;
+        }
+        $status = is_array($result) && isset($result['status']) ? (int) $result['status'] : 0;
+        if ($status > 0) {
+            return $prefix . ' (HTTP ' . $status . ').';
+        }
+        return $prefix . '.';
     }
 
     function getTicketFormData($ticket, $allowedLabels = null) {

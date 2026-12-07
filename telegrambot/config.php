@@ -2,6 +2,36 @@
 
 require_once INCLUDE_DIR . 'class.plugin.php';
 
+class TelegramTestField extends FormField {
+    static $widget = 'TelegramTestWidget';
+
+    function hasData() {
+        return false;
+    }
+}
+
+class TelegramTestWidget extends Widget {
+    function render($options=array()) {
+        $result = $this->field->get('test_result');
+        if (is_array($result) && isset($result['message']) && $result['message'] !== '') {
+            $class = !empty($result['ok']) ? 'success-banner' : 'error-banner';
+            echo '<div class="' . $class . '">' . Format::htmlchars($result['message']) . '</div>';
+        }
+
+        if (!$this->field->get('can_test')) {
+            echo '<span class="faded">Save the instance first, then send a test message.</span>';
+            return;
+        }
+
+        // type=button so Enter still activates Save. The click turns into a
+        // named submit, which the instance dialog includes in the POST.
+        echo '<input type="button" value="Send test message" onclick="'
+            . 'var b=document.createElement(\'input\');'
+            . 'b.type=\'submit\';b.name=\'telegram-test\';b.value=\'1\';'
+            . 'b.style.display=\'none\';this.form.appendChild(b);b.click();">';
+    }
+}
+
 class TelegramChoiceField extends ChoiceField {
     function getChoices($verbose=false, $options=array()) {
         if ($this->_choices === null || $verbose) {
@@ -44,6 +74,13 @@ class TelegramPluginConfig extends PluginConfig {
                     'regex' => '/^(-?\d+|@[A-Za-z][A-Za-z0-9_]{4,31})$/',
                     'validator-error' => 'Enter a numeric chat id (group ids start with -) or a public @channelname',
                 ),
+            )),
+            'telegram-test' => new TelegramTestField(array(
+                'label' => 'Send test message',
+                'can_test' => $this->canTestConfiguration(),
+                'hint' => $this->canTestConfiguration()
+                    ? 'Posts a short message using the token and chat id above, including changes that are not saved yet. Ticket filters are not checked.'
+                    : 'Save the instance first, then send a test message.',
             )),
             'filters' => new SectionBreakField(array(
                 'label' => 'Which tickets are sent',
@@ -150,5 +187,61 @@ class TelegramPluginConfig extends PluginConfig {
         } catch (Throwable $e) {
         }
         return array();
+    }
+
+    function pre_save(&$config, &$errors) {
+        if (!$this->isConfigurationTest() || !$this->canTestConfiguration()) {
+            return true;
+        }
+
+        $token = isset($config['telegram-bot-token']) ? $config['telegram-bot-token'] : '';
+        $chatId = isset($config['telegram-chat-id']) ? $config['telegram-chat-id'] : '';
+        $result = $this->runConfigurationTest($token, $chatId);
+        $form = method_exists($this, 'getForm') ? $this->getForm() : null;
+        $field = (is_object($form) && method_exists($form, 'getField')) ? $form->getField('telegram-test') : null;
+        if (is_object($field) && method_exists($field, 'set')) {
+            $field->set('test_result', $result);
+        } elseif (is_array($result) && !empty($result['message'])) {
+            $errors['telegram-test'] = $result['message'];
+        }
+
+        // Keep the dialog open and leave the saved configuration unchanged.
+        return false;
+    }
+
+    function canTestConfiguration() {
+        return method_exists($this, 'getInstance') && (bool) $this->getInstance();
+    }
+
+    function isConfigurationTest() {
+        return isset($_POST['telegram-test']) && (string) $_POST['telegram-test'] !== '';
+    }
+
+    function runConfigurationTest($token, $chatId) {
+        $failed = array('ok' => false, 'message' => 'The configuration test could not be started.');
+        if (!method_exists($this, 'getInstance')) {
+            return $failed;
+        }
+        $instance = $this->getInstance();
+        if (!is_object($instance) || !method_exists($instance, 'getPlugin')) {
+            return $failed;
+        }
+        try {
+            $plugin = $instance->getPlugin();
+        } catch (Throwable $e) {
+            return $failed;
+        }
+        if (!is_object($plugin) || !method_exists($plugin, 'probeConfiguration')) {
+            return $failed;
+        }
+        try {
+            $result = $plugin->probeConfiguration($token, $chatId);
+        } catch (Throwable $e) {
+            return $failed;
+        }
+        if (!is_array($result) || !isset($result['message'])) {
+            return $failed;
+        }
+        return $result;
     }
 }
